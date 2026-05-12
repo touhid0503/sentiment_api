@@ -1,7 +1,7 @@
 import os
-import json
 import numpy as np
 import keras
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from tensorflow.keras.preprocessing.text import tokenizer_from_json
@@ -9,12 +9,10 @@ from tensorflow.keras.preprocessing.sequence import pad_sequences
 
 # ── Config ────────────────────────────────────────────────────────────────────
 MODEL_PATH = "sentiment_analysis_model.keras"
-TOKENIZER_PATH = "tokenizer.json"  # see note below if you don't have this
+TOKENIZER_PATH = "tokenizer.json"
 MAX_LEN = 100
-VOCAB_SIZE = 20_000
 NUM_CLASSES = 4
 
-# Label map — adjust to match your training labels
 LABELS = {
     0: "very negative",
     1: "negative",
@@ -22,30 +20,27 @@ LABELS = {
     3: "very positive",
 }
 
-# ── Load model ────────────────────────────────────────────────────────────────
-model = keras.saving.load_model(MODEL_PATH)
+# ── Global state ──────────────────────────────────────────────────────────────
+model = None
+tokenizer = None
 
-# ── Load tokenizer ────────────────────────────────────────────────────────────
-# If you saved with Keras Tokenizer:
-#   tokenizer.get_config() -> json  (see how to save below)
-# If you used a HuggingFace tokenizer, swap this block accordingly.
-try:
+
+# ── Lifespan: load model AFTER port opens (fixes Render port timeout) ─────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global model, tokenizer
+    model = keras.saving.load_model(MODEL_PATH)
     with open(TOKENIZER_PATH, "r", encoding="utf-8") as f:
         tokenizer = tokenizer_from_json(f.read())
-except FileNotFoundError:
-    raise RuntimeError(
-        f"Tokenizer file '{TOKENIZER_PATH}' not found. "
-        "Save your tokenizer during training:\n\n"
-        "  import json\n"
-        "  with open('tokenizer.json', 'w') as f:\n"
-        "      f.write(tokenizer.to_json())\n"
-    )
+    yield  # app runs here
+
 
 # ── FastAPI app ───────────────────────────────────────────────────────────────
 app = FastAPI(
     title="Sentiment Analysis API",
     description="4-class sentiment prediction using a Bidirectional LSTM",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 
@@ -99,6 +94,8 @@ def health():
 
 @app.post("/predict", response_model=PredictResponse, tags=["Inference"])
 def predict(req: PredictRequest):
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded yet")
     if not req.text.strip():
         raise HTTPException(status_code=422, detail="text must not be empty")
     inputs = preprocess([req.text])
@@ -108,6 +105,8 @@ def predict(req: PredictRequest):
 
 @app.post("/predict/batch", response_model=BatchResponse, tags=["Inference"])
 def predict_batch(req: BatchRequest):
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded yet")
     if not req.texts:
         raise HTTPException(status_code=422, detail="texts list must not be empty")
     if len(req.texts) > 64:
